@@ -24,7 +24,9 @@ segmentation:
   silence_threshold_db: -40
   # 最短静音持续时间（秒），短于此值的静音不作为切分点
   min_silence_duration: 0.5
-  # 强制硬切时长（秒）：当无合适静音点时，超过此时长强制切分
+  # 非静音段最短时长（秒），短于此值的非静音片段视为噪声丢弃
+  min_speech_duration: 0.3
+  # 强制硬切时长（秒）：单个非静音区间超过此时长强制切分（连续说话无停顿的兜底）
   force_split_length: 30
 
 # Whisper 转写参数（Stage 3）

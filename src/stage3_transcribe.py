@@ -128,6 +128,28 @@ def transcribe_segment(pipe, segment_audio_path: str, whisper_cfg: dict) -> list
     return blocks
 
 
+def map_concat_to_orig(t: float, chunks: list[dict]) -> float:
+    """拼接音频时间戳 → 原音频时间戳。
+
+    每个 chunk 在拼接音频和原音频中都是直接复制（无变速），
+    因此 chunk 内可线性映射：orig = orig_start + (t - concat_start)。
+
+    Args:
+        t: 拼接音频内的时间戳（秒）。
+        chunks: chunks 映射表 [{concat_start, concat_end, orig_start, orig_end}, ...]。
+
+    Returns:
+        原音频中的绝对时间戳（秒）。
+    """
+    for c in chunks:
+        if c["concat_start"] <= t <= c["concat_end"]:
+            return c["orig_start"] + (t - c["concat_start"])
+    # 超出最后一个 chunk（Whisper 偶尔会返回略超的 end）→ 钳到末尾
+    if chunks:
+        return chunks[-1]["orig_end"]
+    return t
+
+
 def run(cfg: dict) -> list[dict]:
     """阶段核心逻辑：用 Whisper 转写所有音频分段。
 
@@ -148,16 +170,16 @@ def run(cfg: dict) -> list[dict]:
     all_blocks = []
     for seg in segments_meta:
         seg_idx = seg["index"]
-        seg_offset = seg["start"]  # 段在原音频中的绝对起点
+        chunks = seg["chunks"]  # 拼接音频 → 原音频的时间戳映射
         seg_file = workdir / seg["file"]
 
         logger.info(f"转写段 {seg_idx}/{len(segments_meta)-1} ({seg['duration']:.1f}s)")
         blocks = transcribe_segment(pipe, str(seg_file), cfg["whisper"])
 
-        # 将段内时间戳转为绝对时间戳
+        # 按 chunks 映射表把拼接音频时间戳还原为原音频绝对时间戳
         for b in blocks:
-            abs_start = seg_offset + b["start"]
-            abs_end = seg_offset + b["end"]
+            abs_start = map_concat_to_orig(b["start"], chunks)
+            abs_end = map_concat_to_orig(b["end"], chunks)
             all_blocks.append({
                 "start": round(abs_start, 3),
                 "end": round(abs_end, 3),

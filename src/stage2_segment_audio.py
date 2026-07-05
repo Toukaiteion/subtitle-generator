@@ -1,26 +1,31 @@
-"""Stage 2: 音频分段
+"""Stage 2: 音频分段（丢弃静音、拼接非静音段）
 
-将长音频切分为 ≤28 秒的短段，且在句尾静音处切分，避免破坏完整句子。
+检测音频中的静音区间，**丢弃静音**，只把非静音段拼接成 ≤28s 的段送给 Whisper。
+拼接时保留每个非静音片段的原始时间戳（chunks 映射表），供 Stage 3 还原绝对时间。
 
 算法:
     1. 用 ffmpeg silencedetect 检测所有静音区间
-    2. 贪心策略：从音频起点开始，累计到接近 max_segment_length 时，
-       选择最近的静音中点作为切分点
-    3. 若长时间无静音点（连续说话），在 force_split_length 处强制切分并警告
+    2. 反求非静音区间（静音之间的部分），过滤掉过短的噪声碎片
+    3. 对超过 max_segment_length 的非静音区间强制切分（连续说话无停顿的兜底）
+    4. 贪心打包：累加非静音区间，加入下一段会超 max_segment_length 则闭合当前组
+    5. 每组用 ffmpeg atrim+concat 拼接成单个 wav（丢弃组内静音）
 
 输入:
     {workdir}/audio.wav   Stage 1 输出
 
 输出:
-    {workdir}/segments/seg_XXXX.wav   分段音频文件
-    {workdir}/segments.json           分段元数据
+    {workdir}/segments/seg_XXXX.wav   拼接后的音频段（已去静音）
+    {workdir}/segments.json           分段元数据（含 chunks 时间戳映射）
         [{
           "index": 0,
-          "start": 0.0,
-          "end": 25.3,
-          "duration": 25.3,
-          "file": "segments/seg_0000.wav"
+          "file": "segments/seg_0000.wav",
+          "duration": 24.5,
+          "chunks": [
+            {"concat_start": 0.0, "concat_end": 8.2, "orig_start": 0.0, "orig_end": 8.2},
+            {"concat_start": 8.2, "concat_end": 16.0, "orig_start": 10.5, "orig_end": 18.3}
+          ]
         }, ...]
+        chunks 间 orig_end → 下一 orig_start 的间隙 = 被丢弃的静音。
 
 调用示例:
     python src/stage2_segment_audio.py --config config/default.yaml
@@ -99,117 +104,190 @@ def detect_silences(
     return silences
 
 
-def compute_segment_points(
+def compute_non_silent_intervals(
     duration: float,
     silences: list[tuple[float, float]],
-    max_length: float = 28,
-    force_split: float = 30,
+    min_speech: float = 0.3,
 ) -> list[tuple[float, float]]:
-    """计算分段切分点。
+    """由静音区间反求非静音区间。
 
-    贪心策略：从 0 出发，每次寻找 [current, current+max_length] 范围内
-    最靠后的静音中点作为切分点；若无静音点则在 force_split 处硬切。
+    非静音 = [0, silence1.start] ∪ [silence1.end, silence2.start] ∪ ... ∪ [silenceN.end, duration]
 
     Args:
         duration: 音频总时长。
-        silences: 静音区间列表。
-        max_length: 单段最大目标时长。
-        force_split: 无静音点时的硬切时长。
+        silences: 静音区间列表 [(start, end), ...]，须按时间排序。
+        min_speech: 非静音段最短时长，短于此值视为噪声丢弃。
 
     Returns:
-        分段区间列表 [(start, end), ...]。
+        非静音区间列表 [(start, end), ...]。
     """
-    segments: list[tuple[float, float]] = []
-    current = 0.0
+    # 构造边界点序列：0, s1, e1, s2, e2, ..., duration
+    boundaries = [0.0]
+    for s, e in silences:
+        boundaries.append(s)
+        boundaries.append(e)
+    boundaries.append(duration)
 
-    while current < duration - 0.01:
-        target_end = current + max_length
+    # 相邻边界两两配对，奇数索引为非静音段
+    intervals = []
+    for i in range(0, len(boundaries) - 1, 2):
+        seg_start = boundaries[i]
+        seg_end = boundaries[i + 1]
+        if seg_end - seg_start >= min_speech:
+            intervals.append((seg_start, seg_end))
 
-        # 如果剩余不足 max_length，直接到结尾
-        if target_end >= duration:
-            segments.append((current, duration))
-            break
+    logger.info(
+        f"非静音区间 {len(intervals)} 段，"
+        f"总时长 {sum(e-s for s,e in intervals):.2f}s / 音频 {duration:.2f}s"
+    )
+    return intervals
 
-        # 在 [current, target_end] 范围内寻找最靠后的静音中点
-        best_cut = None
-        for s, e in silences:
-            mid = (s + e) / 2
-            if current < mid <= target_end:
-                if best_cut is None or mid > best_cut:
-                    best_cut = mid
 
-        if best_cut is not None:
-            segments.append((current, best_cut))
-            current = best_cut
+def split_long_intervals(
+    intervals: list[tuple[float, float]],
+    max_length: float,
+) -> list[tuple[float, float]]:
+    """对超过 max_length 的非静音区间强制切分。
+
+    连续说话无停顿时，单个非静音区间可能很长，按 max_length 切成多段。
+    子区间时间戳连续（无间隙），各自独立打包。
+
+    Args:
+        intervals: 非静音区间列表。
+        max_length: 单段最大时长。
+
+    Returns:
+        切分后的区间列表。
+    """
+    result = []
+    for s, e in intervals:
+        if e - s <= max_length:
+            result.append((s, e))
         else:
-            # 无静音点，检查是否到达 force_split 上限
-            if current + force_split >= duration:
-                segments.append((current, duration))
-                break
-            else:
-                hard_end = current + force_split
-                logger.warning(
-                    f"在 [{current:.1f}, {hard_end:.1f}] 范围内未找到静音点，"
-                    f"将在 {hard_end:.1f}s 处强制切分（可能切断句子）"
-                )
-                segments.append((current, hard_end))
-                current = hard_end
-
-    return segments
+            # 按 max_length 切分
+            cur = s
+            while cur < e - 0.001:
+                seg_end = min(cur + max_length, e)
+                result.append((cur, seg_end))
+                cur = seg_end
+            logger.warning(
+                f"非静音区间 [{s:.1f}, {e:.1f}] 时长 {e-s:.1f}s 超过 {max_length}s，"
+                f"已强制切分（可能切断句子）"
+            )
+    return result
 
 
-def split_audio(audio_path: str, segments: list[tuple[float, float]], out_dir: str) -> list[dict]:
-    """根据切分点用 ffmpeg 切分音频文件。
+def pack_into_groups(
+    intervals: list[tuple[float, float]],
+    max_length: float,
+) -> list[list[tuple[float, float]]]:
+    """贪心打包非静音区间为 ≤max_length 的组。
+
+    累加区间时长，加入下一段会超 max_length 则闭合当前组、开启新组。
+
+    Args:
+        intervals: 非静音区间列表（须已 split_long_intervals 处理）。
+        max_length: 单组最大时长。
+
+    Returns:
+        组列表 [[(s,e), ...], ...]。
+    """
+    groups = []
+    current = []
+    current_dur = 0.0
+
+    for s, e in intervals:
+        dur = e - s
+        if current and current_dur + dur > max_length:
+            # 闭合当前组
+            groups.append(current)
+            current = []
+            current_dur = 0.0
+        current.append((s, e))
+        current_dur += dur
+
+    if current:
+        groups.append(current)
+
+    logger.info(f"打包为 {len(groups)} 组，每组 ≤{max_length}s")
+    return groups
+
+
+def concat_audio_group(
+    audio_path: str,
+    group: list[tuple[float, float]],
+    out_file: Path,
+) -> dict:
+    """用 ffmpeg atrim+concat 拼接一组非静音区间为单个 wav。
+
+    完整命令示例:
+        ffmpeg -y -i audio.wav -filter_complex "
+        [0:a]atrim=start=0:end=8.2,asetpts=PTS-STARTPTS[a0];
+        [0:a]atrim=start=10.5:end=18.3,asetpts=PTS-STARTPTS[a1];
+        [a0][a1]concat=n=2:v=0:a=1[out]
+        " -map "[out]" -ar 16000 -ac 1 -acodec pcm_s16le seg_0000.wav
 
     Args:
         audio_path: 源音频路径。
-        segments: 切分区间列表。
-        out_dir: 输出目录。
+        group: 非静音区间列表 [(start, end), ...]。
+        out_file: 输出文件路径。
 
     Returns:
-        分段元数据列表。
+        该段的元数据 {index, file, duration, chunks}。
     """
-    out_dir = ensure_dir(out_dir)
-    metadata = []
+    # 构建 filter_complex 字符串与 chunks 映射
+    filter_parts = []
+    concat_inputs = []
+    chunks = []
+    concat_offset = 0.0
 
-    for idx, (start, end) in enumerate(segments):
-        duration = end - start
-        seg_file = out_dir / f"seg_{idx:04d}.wav"
+    for i, (s, e) in enumerate(group):
+        dur = e - s
+        filter_parts.append(
+            f"[0:a]atrim=start={s:.6f}:end={e:.6f},asetpts=PTS-STARTPTS[a{i}]"
+        )
+        concat_inputs.append(f"[a{i}]")
+        chunks.append({
+            "concat_start": round(concat_offset, 3),
+            "concat_end": round(concat_offset + dur, 3),
+            "orig_start": round(s, 3),
+            "orig_end": round(e, 3),
+        })
+        concat_offset += dur
 
-        # 完整命令: ffmpeg -y -i audio.wav -ss 0.0 -t 25.3 -acodec pcm_s16le -ar 16000 -ac 1 seg_0000.wav
-        # -ss 在 -i 之后为精确 seek（慢但准）；-ss 在 -i 之前为快速 seek（快但可能不准）
-        # 这里用精确 seek 保证切分精度
-        cmd = [
-            "ffmpeg", "-y",
-            "-i", audio_path,
-            "-ss", str(start),
-            "-t", str(duration),
-            "-acodec", "pcm_s16le",
-            "-ar", "16000",
-            "-ac", "1",
-            str(seg_file),
-        ]
-        result = subprocess.run(cmd, capture_output=True, text=True)
-        if result.returncode != 0:
-            raise RuntimeError(
-                f"切分段 {idx} 失败: {result.stderr[-300:]}"
-            )
+    n = len(group)
+    filter_complex = (
+        ";".join(filter_parts)
+        + f";{''.join(concat_inputs)}concat=n={n}:v=0:a=1[out]"
+    )
 
-        meta = {
-            "index": idx,
-            "start": round(start, 3),
-            "end": round(end, 3),
-            "duration": round(duration, 3),
-            "file": f"segments/seg_{idx:04d}.wav",
-        }
-        metadata.append(meta)
-        logger.debug(f"切分段 {idx}: {start:.2f}s - {end:.2f}s ({duration:.2f}s)")
+    # 完整命令: ffmpeg -y -i audio.wav -filter_complex "<filters>" -map "[out]" -ar 16000 -ac 1 -acodec pcm_s16le seg_0000.wav
+    cmd = [
+        "ffmpeg", "-y",
+        "-i", audio_path,
+        "-filter_complex", filter_complex,
+        "-map", "[out]",
+        "-ar", "16000",
+        "-ac", "1",
+        "-acodec", "pcm_s16le",
+        str(out_file),
+    ]
 
-    return metadata
+    logger.debug(f"concat 命令: {' '.join(cmd[:3])} ... (filter_complex 长度 {len(filter_complex)})")
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    if result.returncode != 0:
+        raise RuntimeError(f"拼接失败: {result.stderr[-500:]}")
+
+    total_dur = sum(e - s for s, e in group)
+    return {
+        "file": f"segments/{out_file.name}",
+        "duration": round(total_dur, 3),
+        "chunks": chunks,
+    }
 
 
 def run(cfg: dict) -> list[dict]:
-    """阶段核心逻辑：按静音切分音频为 ≤28s 的段。
+    """阶段核心逻辑：丢弃静音、拼接非静音段为 ≤28s 的段。
 
     供 main.py 编排器直接调用，无需 subprocess。
 
@@ -217,7 +295,7 @@ def run(cfg: dict) -> list[dict]:
         cfg: 已解析的配置字典（paths.workdir 已转为绝对路径）。
 
     Returns:
-        分段元数据列表。
+        分段元数据列表（含 chunks 时间戳映射）。
     """
     workdir = Path(cfg["paths"]["workdir"])
     audio_path = str(workdir / "audio.wav")
@@ -232,7 +310,7 @@ def run(cfg: dict) -> list[dict]:
     max_length = seg_cfg["max_segment_length"]
     threshold = seg_cfg["silence_threshold_db"]
     min_dur = seg_cfg["min_silence_duration"]
-    force_split = seg_cfg.get("force_split_length", 30)
+    min_speech = seg_cfg.get("min_speech_duration", 0.3)
 
     # 1. 查询总时长
     duration = get_audio_duration(audio_path)
@@ -241,14 +319,37 @@ def run(cfg: dict) -> list[dict]:
     # 2. 检测静音
     silences = detect_silences(audio_path, threshold, min_dur)
 
-    # 3. 计算切分点
-    segments = compute_segment_points(duration, silences, max_length, force_split)
-    logger.info(f"分为 {len(segments)} 段，平均时长 {duration/len(segments):.2f}s")
+    # 3. 反求非静音区间（丢弃静音）
+    intervals = compute_non_silent_intervals(duration, silences, min_speech)
 
-    # 4. 切分音频
-    metadata = split_audio(audio_path, segments, seg_dir)
+    # 4. 强制切分超长区间
+    intervals = split_long_intervals(intervals, max_length)
 
-    # 5. 写入元数据
+    # 5. 贪心打包为 ≤max_length 的组
+    groups = pack_into_groups(intervals, max_length)
+
+    # 6. 拼接每组并生成元数据
+    seg_dir = ensure_dir(seg_dir)
+    metadata = []
+    total_speech = 0.0
+    for idx, group in enumerate(groups):
+        seg_file = seg_dir / f"seg_{idx:04d}.wav"
+        meta = concat_audio_group(audio_path, group, seg_file)
+        meta = {"index": idx, **meta}
+        metadata.append(meta)
+        total_speech += meta["duration"]
+        logger.debug(
+            f"段 {idx}: {meta['duration']:.1f}s, "
+            f"{len(group)} 个非静音片段"
+        )
+
+    saved = duration - total_speech
+    logger.info(
+        f"生成 {len(metadata)} 段，有效语音 {total_speech:.2f}s / {duration:.2f}s，"
+        f"丢弃静音 {saved:.2f}s"
+    )
+
+    # 7. 写入元数据
     write_json(metadata, workdir / "segments.json")
     logger.info(f"分段元数据已写入: {workdir / 'segments.json'}")
     return metadata

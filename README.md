@@ -19,7 +19,7 @@
 [Stage 1] ffmpeg 提取音频 ──► 16kHz mono WAV
    │
    ▼
-[Stage 2] 静音检测分段   ──► segments/*.wav + segments.json
+[Stage 2] 静音检测+去静音拼接 ──► segments/*.wav + segments.json (含 chunks 时间戳映射)
    │
    ▼
 [Stage 3] Whisper 转写    ──► transcription.json (日语 + 时间戳)
@@ -42,7 +42,7 @@ subtitle-generator/
 ├── src/
 │   ├── common/                     # 共享模块（配置、日志、工具）
 │   ├── stage1_extract_audio.py     # 音频提取
-│   ├── stage2_segment_audio.py     # 音频分段
+│   ├── stage2_segment_audio.py     # 去静音+拼接分段
 │   ├── stage3_transcribe.py        # Whisper 转写
 │   ├── stage4_translate.py         # 日译中
 │   └── stage5_subtitle.py          # 字幕生成
@@ -180,25 +180,30 @@ ffmpeg -i audio.wav -af silencedetect=noise=-40dB:d=0.5 -f null -
 
 输出解析自 stderr 中的 `silence_start:` / `silence_end:` 行。
 
-### 3. 音频切分（Stage 2）
+### 3. 非静音拼接（Stage 2）
 
-按时间区间切出一段音频。
+丢弃静音段，把多个非静音区间拼接成单个 wav（≤28s），用 ffmpeg `atrim`+`concat` filter_complex 单命令完成。
 
 ```bash
-ffmpeg -y -i audio.wav -ss 0.0 -t 25.3 -acodec pcm_s16le -ar 16000 -ac 1 seg_0000.wav
+ffmpeg -y -i audio.wav -filter_complex "
+[0:a]atrim=start=0:end=8.2,asetpts=PTS-STARTPTS[a0];
+[0:a]atrim=start=10.5:end=18.3,asetpts=PTS-STARTPTS[a1];
+[0:a]atrim=start=22.1:end=30.6,asetpts=PTS-STARTPTS[a2];
+[a0][a1][a2]concat=n=3:v=0:a=1[out]
+" -map "[out]" -ar 16000 -ac 1 -acodec pcm_s16le seg_0000.wav
 ```
 
 | 参数 | 含义 |
 |------|------|
 | `-y` | 覆盖已存在输出 |
-| `-i audio.wav` | 输入音频 |
-| `-ss 0.0` | 起始时间（秒）；放在 `-i` 之后为精确 seek |
-| `-t 25.3` | 持续时长（秒） |
-| `-acodec pcm_s16le` | 16-bit PCM 编码 |
-| `-ar 16000` | 采样率 16kHz |
-| `-ac 1` | 单声道 |
+| `-i audio.wav` | 输入音频（同一个源多次 atrim） |
+| `atrim=start=S:end=E` | 截取 [S, E] 区间的音频（非静音段） |
+| `asetpts=PTS-STARTPTS` | 重置时间戳从 0 开始（拼接必需） |
+| `concat=n=3:v=0:a=1` | 拼接 3 段音频（无视频流） |
+| `-map "[out]"` | 取 filter 输出 |
+| `-ar 16000 -ac 1 -acodec pcm_s16le` | 16kHz 单声道 16-bit PCM |
 
-> `-ss` 位置：放在 `-i` **之前**为快速 seek（快但可能不准）；放在 `-i` **之后**为精确 seek（慢但准）。本项目用精确 seek。
+> 拼接后音频时长 = 各非静音段时长之和（静音被丢弃）。chunks 映射表记录每段在拼接音频与原音频中的时间戳对应关系，供 Stage 3 还原绝对时间。
 
 ### 4. 时长查询（audio_utils）
 

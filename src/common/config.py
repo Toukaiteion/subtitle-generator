@@ -45,6 +45,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "max_segment_length": 28,
         "silence_threshold_db": -40,
         "min_silence_duration": 0.5,
+        "min_speech_duration": 0.3,
         "force_split_length": 30,
     },
     "whisper": {
