@@ -1,0 +1,88 @@
+# 日语字幕生成器默认配置
+# 所有路径相对于项目根目录（即本文件所在目录的上一级）
+
+paths:
+  # 运行时工作目录（存放中间产物：音频、分段、转写、翻译结果）
+  workdir: ./workdir
+  # 最终字幕输出目录
+  output: ./output
+
+# 音频提取参数（Stage 1）
+audio:
+  # 采样率：Whisper 要求 16000Hz
+  sample_rate: 16000
+  # 单声道（ASR 标准输入）
+  mono: true
+  # 输出格式
+  format: wav
+
+# 音频分段参数（Stage 2）
+segmentation:
+  # 单段最大时长（秒），留 2s 余量低于 Whisper 30s 上限
+  max_segment_length: 28
+  # 静音检测阈值（dBFS），低于此值视为静音
+  silence_threshold_db: -40
+  # 最短静音持续时间（秒），短于此值的静音不作为切分点
+  min_silence_duration: 0.5
+  # 强制硬切时长（秒）：当无合适静音点时，超过此时长强制切分
+  force_split_length: 30
+
+# Whisper 转写参数（Stage 3）
+whisper:
+  # ModelScope 模型 ID（国内镜像）
+  model_id: "openai-mirror/whisper-large-v3-turbo"
+  # 设备：auto（自动检测 cuda/cpu）、cuda:0、cpu
+  device: "auto"
+  # 数据类型：auto（cuda 用 float16，cpu 用 float32）、float16、float32
+  torch_dtype: "auto"
+  # 源音频语言（日语）
+  language: "japanese"
+  # 任务：transcribe（转写）或 translate（翻译为英文）
+  task: "transcribe"
+  # 批处理大小（推理时）
+  batch_size: 1
+  # 生成参数
+  generate_kwargs:
+    max_new_tokens: 448
+    num_beams: 1
+    condition_on_prev_tokens: false
+    compression_ratio_threshold: 1.35
+    temperature: [0.0, 0.2, 0.4, 0.6, 0.8, 1.0]
+    logprob_threshold: -1.0
+    no_speech_threshold: 0.6
+
+# 翻译参数（Stage 4）
+translation:
+  # 翻译后端：local（本地模型）或 api（OpenAI 兼容 API）
+  backend: "local"
+  # 本地翻译模型配置
+  local:
+    # 日译中翻译模型（Helsinki-NLP 较轻量，适合本地运行）
+    # 如需更高质量可换为 sugoi-translator 或大模型
+    model_id: "Helsinki-NLP/opus-mt-ja-zh"
+    device: "auto"
+  # API 翻译配置（backend=api 时生效）
+  api:
+    # OpenAI 兼容 API 基础地址（可指向 OpenAI、DeepL 兼容服务、本地 LLM 等）
+    base_url: "https://api.openai.com/v1"
+    # 模型名称
+    model: "gpt-4o-mini"
+    # API Key 从环境变量读取（避免硬编码）
+    api_key_env: "OPENAI_API_KEY"
+    # 生成温度（0-1，越低越确定）
+    temperature: 0.3
+    # 单次请求最大 token 数
+    max_tokens: 1000
+
+# 字幕生成参数（Stage 5）
+subtitle:
+  # 每行最大字符数（中文/日文按字计算）
+  max_chars_per_line: 20
+  # 单条字幕最大时长（秒），超长则按标点二次切分
+  max_duration: 7
+  # 最小字幕时长（秒），避免闪烁
+  min_duration: 1.0
+  # 字幕间最小间隔（秒）
+  min_gap: 0.1
+  # 是否生成双语合并文件
+  bilingual: true

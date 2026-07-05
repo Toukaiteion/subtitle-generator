@@ -1,0 +1,257 @@
+Whisper
+Whisper 是一种最先进的自动语音识别（ASR）和语音翻译模型，由 OpenAI 的 Alec Radford 等人在论文 Robust Speech Recognition via Large-Scale Weak Supervision 中提出。该模型在超过 500 万小时的标注数据上进行了训练，展示了在零样本设置下对多个数据集和领域的强大泛化能力。
+
+Whisper large-v3-turbo 是一个经过微调的剪枝版 Whisper large-v3。换句话说，它与原模型完全相同，只是解码层的数量从 32 层减少到了 4 层。因此，模型运行速度大幅提升，但代价是质量略有下降。更多详情请参见 这个 GitHub 讨论。
+
+免责声明：此模型卡片的内容部分由 🤗 Hugging Face 团队编写，部分内容复制粘贴自原始模型卡片。
+
+使用方法
+Whisper large-v3-turbo 在 Hugging Face 🤗 Transformers 中得到支持。要运行该模型，请首先安装 Transformers 库。在此示例中，我们还将安装 🤗 Datasets 来从 Hugging Face Hub 加载玩具音频数据集，并安装 🤗 Accelerate 以减少模型加载时间：
+
+pip install --upgrade pip
+pip install --upgrade transformers datasets[audio] accelerate
+可以使用 pipeline 类来转录任意长度的音频：
+
+import torch
+from modelscope import AutoModelForSpeechSeq2Seq, AutoProcessor, pipeline
+from datasets import load_dataset
+
+
+device = "cuda:0" if torch.cuda.is_available() else "cpu"
+torch_dtype = torch.float16 if torch.cuda.is_available() else torch.float32
+
+model_id = "openai-mirror/whisper-large-v3-turbo"
+
+model = AutoModelForSpeechSeq2Seq.from_pretrained(
+    model_id, torch_dtype=torch_dtype, low_cpu_mem_usage=True, use_safetensors=True
+)
+model.to(device)
+
+processor = AutoProcessor.from_pretrained(model_id)
+
+pipe = pipeline(
+    "automatic-speech-recognition",
+    model=model,
+    tokenizer=processor.tokenizer,
+    feature_extractor=processor.feature_extractor,
+    torch_dtype=torch_dtype,
+    device=device,
+)
+
+dataset = load_dataset("distil-whisper/librispeech_long", "clean", split="validation")
+sample = dataset[0]["audio"]
+
+result = pipe(sample)
+print(result["text"])
+要转录本地音频文件，只需在调用 pipeline 时传递音频文件路径即可：
+
+result = pipe("audio.mp3")
+通过指定音频文件列表并设置 batch_size 参数，可以并行转录多个音频文件：
+
+result = pipe(["audio_1.mp3", "audio_2.mp3"], batch_size=2)
+Transformers 兼容所有 Whisper 解码策略，例如温度回退和基于前一标记的条件。以下示例演示了如何启用这些启发式方法：
+
+generate_kwargs = {
+    "max_new_tokens": 448,
+    "num_beams": 1,
+    "condition_on_prev_tokens": False,
+    "compression_ratio_threshold": 1.35,  # zlib compression ratio threshold (in token space)
+    "temperature": (0.0, 0.2, 0.4, 0.6, 0.8, 1.0),
+    "logprob_threshold": -1.0,
+    "no_speech_threshold": 0.6,
+    "return_timestamps": True,
+}
+
+result = pipe(sample, generate_kwargs=generate_kwargs)
+Whisper 可以自动预测源音频的语言。如果事先已知源音频语言，可以将其作为参数传递给 pipeline：
+
+result = pipe(sample, generate_kwargs={"language": "english"})
+默认情况下，Whisper 执行的是 语音转录 任务，其中源音频语言与目标文本语言相同。要执行 语音翻译 任务，即目标文本为英语，请将任务设置为 "translate"：
+
+result = pipe(sample, generate_kwargs={"task": "translate"})
+最后，模型还可以预测时间戳。对于句子级时间戳，传递 return_timestamps 参数：
+
+result = pipe(sample, return_timestamps=True)
+print(result["chunks"])
+对于单词级时间戳：
+
+result = pipe(sample, return_timestamps="word")
+print(result["chunks"])
+上述参数可以单独使用或组合使用。例如，要执行法语源音频的语音转录任务，并返回句子级时间戳，可以使用以下代码：
+
+result = pipe(sample, return_timestamps=True, generate_kwargs={"language": "french", "task": "translate"})
+print(result["chunks"])
+对生成参数有更多控制的需求，可以直接使用模型 + 处理器 API：
+额外的速度和内存优化
+您可以应用额外的速度和内存优化来进一步降低 Whisper 的推理速度和显存需求。
+
+分块长格式
+Whisper 的接收范围为 30 秒。为了转录超过这个时长的音频，需要使用以下两种长格式算法之一：
+
+顺序法： 使用“滑动窗口”进行缓冲推理，依次转录 30 秒的片段
+分块法： 将长音频文件分割成较短的部分（段之间有少量重叠），独立转录每个部分，并在边界处将结果转录拼接起来
+在以下情况下应使用顺序长格式算法：
+
+转录准确性是最重要的因素，而速度则不那么重要
+您正在转录批量长音频文件，在这种情况下，顺序法的延迟与分块法相当，但准确率可提高多达 0.5% WER
+相反，在以下情况下应使用分块算法：
+
+转录速度是最重要的因素
+您正在转录单个长音频文件
+默认情况下，Transformers 使用顺序算法。要启用分块算法，请将 chunk_length_s 参数传递给 pipeline。对于 large-v3，30 秒的块长度是最优的。要对长音频文件启用批处理，请传递参数 batch_size：
+
+import torch
+from modelscope import AutoModelForSpeechSeq2Seq, AutoProcessor, pipeline
+from datasets import load_dataset
+
+
+device = "cuda:0" if torch.cuda.is_available() else "cpu"
+torch_dtype = torch.float16 if torch.cuda.is_available() else torch.float32
+
+model_id = "openai-mirror/whisper-large-v3-turbo"
+
+model = AutoModelForSpeechSeq2Seq.from_pretrained(
+    model_id, torch_dtype=torch_dtype, low_cpu_mem_usage=True
+)
+model.to(device)
+
+processor = AutoProcessor.from_pretrained(model_id)
+
+pipe = pipeline(
+    "automatic-speech-recognition",
+    model=model,
+    tokenizer=processor.tokenizer,
+    feature_extractor=processor.feature_extractor,
+    chunk_length_s=30,
+    batch_size=16,  # batch size for inference - set based on your device
+    torch_dtype=torch_dtype,
+    device=device,
+)
+
+dataset = load_dataset("distil-whisper/librispeech_long", "clean", split="validation")
+sample = dataset[0]["audio"]
+
+result = pipe(sample)
+print(result["text"])
+Torch 编译
+Whisper 前向传播与 torch.compile 兼容，可以实现 4.5 倍的速度提升。
+
+注意： torch.compile 当前不兼容分块长格式算法或 Flash Attention 2 ⚠️
+
+import torch
+from torch.nn.attention import SDPBackend, sdpa_kernel
+from modelscope import AutoModelForSpeechSeq2Seq, AutoProcessor, pipeline
+from datasets import load_dataset
+from tqdm import tqdm
+
+torch.set_float32_matmul_precision("high")
+
+device = "cuda:0" if torch.cuda.is_available() else "cpu"
+torch_dtype = torch.float16 if torch.cuda.is_available() else torch.float32
+
+model_id = "openai-mirror/whisper-large-v3-turbo"
+
+model = AutoModelForSpeechSeq2Seq.from_pretrained(
+    model_id, torch_dtype=torch_dtype, low_cpu_mem_usage=True
+).to(device)
+
+# Enable static cache and compile the forward pass
+model.generation_config.cache_implementation = "static"
+model.generation_config.max_new_tokens = 256
+model.forward = torch.compile(model.forward, mode="reduce-overhead", fullgraph=True)
+
+processor = AutoProcessor.from_pretrained(model_id)
+
+pipe = pipeline(
+    "automatic-speech-recognition",
+    model=model,
+    tokenizer=processor.tokenizer,
+    feature_extractor=processor.feature_extractor,
+    torch_dtype=torch_dtype,
+    device=device,
+)
+
+dataset = load_dataset("distil-whisper/librispeech_long", "clean", split="validation")
+sample = dataset[0]["audio"]
+
+# 2 warmup steps
+for _ in tqdm(range(2), desc="Warm-up step"):
+    with sdpa_kernel(SDPBackend.MATH):
+        result = pipe(sample.copy(), generate_kwargs={"min_new_tokens": 256, "max_new_tokens": 256})
+
+# fast run
+with sdpa_kernel(SDPBackend.MATH):
+    result = pipe(sample.copy())
+
+print(result["text"])
+Flash Attention 2
+如果您的 GPU 支持并且您没有使用 torch.compile，我们建议使用 Flash-Attention 2。 为此，首先安装 Flash Attention：
+
+pip install flash-attn --no-build-isolation
+然后将 attn_implementation="flash_attention_2" 传递给 from_pretrained：
+
+model = AutoModelForSpeechSeq2Seq.from_pretrained(model_id, torch_dtype=torch_dtype, low_cpu_mem_usage=True, attn_implementation="flash_attention_2")
+Torch Scale-Product-Attention (SDPA)
+如果您的 GPU 不支持 Flash Attention，我们建议使用 PyTorch 缩放点积注意力 (SDPA)。 对于 PyTorch 版本 2.1.1 或更高版本，默认会激活此注意力实现。要检查您是否安装了兼容的 PyTorch 版本，请运行以下 Python 代码片段：
+
+from transformers.utils import is_torch_sdpa_available
+
+print(is_torch_sdpa_available())
+如果上述代码返回 True，则说明您已安装有效版本的 PyTorch 并且 SDPA 默认已激活。如果返回 False，则需要根据官方指南升级您的 PyTorch 版本。
+
+一旦安装了有效的 PyTorch 版本，默认就会激活 SDPA。也可以通过指定 attn_implementation="sdpa" 显式设置如下：
+
+model = AutoModelForSpeechSeq2Seq.from_pretrained(model_id, torch_dtype=torch_dtype, low_cpu_mem_usage=True, attn_implementation="sdpa")
+有关如何使用 SDPA 的更多信息，请参阅 Transformers SDPA 文档。
+
+模型详情
+Whisper 是一个基于 Transformer 的编码器-解码器模型，也被称为_序列到序列_模型。Whisper 模型有两种类型：仅限英语和多语言。仅限英语的模型是在英语语音识别任务上训练的。多语言模型同时在多语言语音识别和语音翻译任务上进行训练。对于语音识别，该模型预测与音频相同语言的转录文本。对于语音翻译，该模型预测将音频转换为不同语言的转录文本。
+
+Whisper 检查点有五种不同模型大小的配置。最小的四种既有仅限英语版本也有多语言版本。最大的检查点只有多语言版本。所有十个预训练检查点都可以在 Hugging Face Hub 上找到。 这些检查点汇总在下表中，并附有指向 Hub 上模型的链接：
+
+大小	参数数量	仅限英语	多语言
+tiny	39 M	✓	✓
+base	74 M	✓	✓
+small	244 M	✓	✓
+medium	769 M	✓	✓
+large	1550 M	x	✓
+large-v2	1550 M	x	✓
+large-v3	1550 M	x	✓
+large-v3-turbo	809 M	x	✓
+微调
+预训练的 Whisper 模型展示了强大的泛化能力，可以适应不同的数据集和领域。然而，通过微调，其对某些语言和任务的预测能力还可以进一步提高。博客文章 使用 🤗 Transformers 微调 Whisper 提供了一个逐步指南，说明如何使用最少 5 小时的标注数据来微调 Whisper 模型。
+
+评估用途
+这些模型的主要预期用户是研究鲁棒性、泛化能力、功能、偏见和当前模型限制的人工智能研究人员。然而，Whisper 作为开发者的一种自动语音识别（ASR）解决方案也非常有用，尤其是在英语语音识别方面。我们认识到，一旦模型发布，就不可能仅限于“预期”的用途，也无法为什么是或不是研究划定合理的界限。
+
+这些模型主要是在自动语音识别（ASR）和语音到英语的翻译任务上进行训练和评估的。它们在大约10种语言中显示出了强大的ASR结果。如果对特定任务如语音活动检测、说话人分类或说话人日记化等进行微调，它们可能会表现出额外的能力，但在这些领域尚未经过稳健的评估。我们强烈建议用户在部署前针对具体情境和领域对模型进行全面的评估。
+
+特别是，我们警告不要使用 Whisper 模型来转录未经当事人同意录制的声音，或者声称使用这些模型进行任何形式的主观分类。我们不建议在高风险领域如决策上下文中使用这些模型，在这些领域中准确性的缺陷可能导致结果的重大偏差。该模型旨在用于转录和翻译语音，将其用于分类不仅是未经过评估的，也是不合适的，尤其是用来推断人类属性时。
+
+训练数据
+没有提供相关信息。
+
+性能与局限性
+我们的研究表明，与许多现有的ASR系统相比，这些模型在应对口音、背景噪音、专业术语以及多种语言到英语的零样本翻译方面表现出了更好的鲁棒性；并且在语音识别和翻译方面的准确性接近最先进水平。
+
+然而，由于这些模型是使用大规模噪声数据以弱监督的方式训练的，因此预测可能包含音频输入中实际上并未说出的文字（即幻觉）。我们认为这种情况发生的原因在于，鉴于模型对语言的一般理解，它们在尝试预测音频中的下一个词的同时也在试图转录音频本身。
+
+我们的模型在不同语言上的表现参差不齐，并且我们观察到在资源较少和/或发现度较低的语言或我们在这些语言上拥有较少训练数据的情况下准确性较低。此外，对于某些语言的不同口音和方言，模型的表现也存在差异，这可能包括不同性别、种族、年龄或其他人口统计学特征的说话者之间较高的单词错误率。我们的完整评估结果可以在伴随此次发布的论文中找到。
+
+此外，模型的序列到序列架构使其容易生成重复的文本，这可以通过束搜索和温度调度在一定程度上缓解，但不能完全解决。对这些限制的进一步分析可以在论文中找到。这种行为和幻觉现象在资源较少和/或可发现性较低的语言上可能会更加严重。
+
+更广泛的影响
+我们预计 Whisper 模型的转录能力可能被用于改进无障碍工具。虽然 Whisper 模型本身不能直接用于实时转录——但其速度和大小表明，其他人可以在此基础上构建应用程序，以实现接近实时的语音识别和翻译。基于 Whisper 模型构建的有益应用程序的实际价值表明，这些模型性能上的差异可能会带来实际的经济影响。
+
+随着 Whisper 的发布，也存在潜在的双重用途问题。虽然我们希望这项技术主要被用于有益的目的，但使自动语音识别（ASR）技术更容易获取也可能让更多的参与者能够构建强大的监控技术或扩大现有的监控工作规模，因为该技术的速度和准确性允许以较低的成本自动转录和翻译大量的音频通信。此外，这些模型可能具备一些开箱即用的能力来识别特定个体，这反过来又带来了与双重用途及性能差异相关的安全顾虑。实际上，我们认为转录成本并不是扩展监控项目的限制因素。
+
+BibTeX 条目和引用信息
+@misc{radford2022whisper,
+  doi = {10.48550/ARXIV.2212.04356},
+  url = {https://arxiv.org/abs/2212.04356},
+  author = {Radford, Alec and Kim, Jong Wook and Xu, Tao and Brockman, Greg and McLeavey, Christine and Sutskever, Ilya},
+  title = {Robust Speech Recognition via Large-Scale Weak Supervision},
+  publisher = {arXiv},
+  year = {2022},
+  copyright = {arXiv.org perpetual, non-exclusive license}
+}

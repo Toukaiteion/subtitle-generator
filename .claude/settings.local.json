@@ -1,0 +1,9 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(ffmpeg -version)",
+      "Bash(command -v ffmpeg)",
+      "Bash(pip3 list:*)"
+    ]
+  }
+}

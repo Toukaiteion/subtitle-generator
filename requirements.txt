@@ -1,0 +1,14 @@
+# 音频/视频处理
+# Whisper ASR 与模型加载（ModelScope 源）
+torch>=2.1.0
+transformers>=4.40.0
+modelscope>=1.10.0
+accelerate>=0.20.0
+soundfile>=0.12.0
+
+# 配置与工具
+pyyaml>=6.0
+tqdm>=4.65.0
+
+# 翻译 API 客户端（可选，仅在使用 API 翻译后端时需要）
+openai>=1.0.0
