@@ -23,6 +23,8 @@ def get_audio_duration(audio_path: str | Path) -> float:
         RuntimeError: ffprobe 调用失败。
     """
     audio_path = str(audio_path)
+    # 完整命令: ffprobe -v error -show_entries format=duration -of json audio.wav
+    # 返回 JSON: {"format": {"duration": "123.456"}}
     cmd = [
         "ffprobe",
         "-v", "error",

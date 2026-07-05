@@ -35,7 +35,8 @@
 
 ```
 subtitle-generator/
-├── run.sh                          # 主编排脚本
+├── main.py                         # Python CLI 入口（可打包为可执行文件）
+├── run.sh                          # Shell 编排脚本（开发期便捷用）
 ├── requirements.txt                # Python 依赖
 ├── config/default.yaml             # 配置文件
 ├── src/
@@ -71,7 +72,27 @@ pip install -r requirements.txt
 
 ## 使用
 
-### 端到端运行
+### Python CLI 入口（推荐，可打包）
+
+```bash
+python main.py video.mp4
+```
+
+常用选项：
+
+```bash
+python main.py video.mp4 -o ./my_output          # 指定输出目录
+python main.py video.mp4 -w ./tmp                 # 指定工作目录
+python main.py video.mp4 -c my_config.yaml        # 指定配置文件
+python main.py video.mp4 --stage 2                # 只运行阶段 2
+python main.py video.mp4 --no-bilingual           # 不生成双语字幕
+python main.py video.mp4 -v                       # 调试日志
+python main.py --help                             # 查看所有参数
+```
+
+参数优先级：**CLI 参数 > 配置文件 > 内置默认**。未指定路径时基于当前工作目录解析（`./output`、`./workdir`），目录不存在自动创建。无配置文件时使用代码内置默认配置。
+
+### Shell 脚本入口
 
 ```bash
 bash run.sh /path/to/video.mp4
@@ -89,20 +110,111 @@ bash run.sh /path/to/video.mp4 config/default.yaml
 
 ```bash
 # Stage 1: 提取音频
-python src/stage1_extract_audio.py --input video.mp4 --config config/default.yaml
+python src/stage1_extract_audio.py --input video.mp4
 
 # Stage 2: 音频分段
-python src/stage2_segment_audio.py --config config/default.yaml
+python src/stage2_segment_audio.py
 
 # Stage 3: Whisper 转写
-python src/stage3_transcribe.py --config config/default.yaml
+python src/stage3_transcribe.py
 
 # Stage 4: 翻译
-python src/stage4_translate.py --config config/default.yaml
+python src/stage4_translate.py
 
 # Stage 5: 生成字幕
-python src/stage5_subtitle.py --config config/default.yaml
+python src/stage5_subtitle.py --input-name video.mp4
 ```
+
+> 所有阶段都支持 `--config` 指定配置文件，省略时自动查找。
+
+### 打包为可执行文件
+
+后续可用 PyInstaller 打包为单文件可执行程序：
+
+```bash
+pip install pyinstaller
+pyinstaller --onefile --name subtitle-generator main.py
+```
+
+打包后无需 Python 环境即可运行，配置文件可选（内置默认兜底）：
+
+```bash
+./dist/subtitle-generator video.mp4 -o ./subtitles
+```
+
+## ffmpeg 命令参考
+
+项目内部通过 `subprocess` 调用以下 ffmpeg/ffprobe 命令，列出便于手动复现与调试。
+
+### 1. 音频提取（Stage 1）
+
+将视频/音频转为 16kHz 单声道 PCM WAV（Whisper 输入要求）。
+
+```bash
+ffmpeg -y -i input.mp4 -vn -ac 1 -ar 16000 -acodec pcm_s16le -f wav audio.wav
+```
+
+| 参数 | 含义 |
+|------|------|
+| `-y` | 覆盖已存在输出 |
+| `-i input.mp4` | 输入文件 |
+| `-vn` | 丢弃视频流（只处理音频） |
+| `-ac 1` | 单声道 |
+| `-ar 16000` | 采样率 16kHz |
+| `-acodec pcm_s16le` | 16-bit PCM 编码（Whisper 兼容） |
+| `-f wav` | 输出 WAV 容器 |
+
+### 2. 静音检测（Stage 2）
+
+检测音频中的静音区间，用于在句尾处切分。
+
+```bash
+ffmpeg -i audio.wav -af silencedetect=noise=-40dB:d=0.5 -f null -
+```
+
+| 参数 | 含义 |
+|------|------|
+| `-i audio.wav` | 输入音频 |
+| `-af silencedetect=noise=-40dB:d=0.5` | 静音检测滤镜：阈值 -40dB、最短持续 0.5s |
+| `-f null -` | 不输出实际文件（结果在 stderr） |
+
+输出解析自 stderr 中的 `silence_start:` / `silence_end:` 行。
+
+### 3. 音频切分（Stage 2）
+
+按时间区间切出一段音频。
+
+```bash
+ffmpeg -y -i audio.wav -ss 0.0 -t 25.3 -acodec pcm_s16le -ar 16000 -ac 1 seg_0000.wav
+```
+
+| 参数 | 含义 |
+|------|------|
+| `-y` | 覆盖已存在输出 |
+| `-i audio.wav` | 输入音频 |
+| `-ss 0.0` | 起始时间（秒）；放在 `-i` 之后为精确 seek |
+| `-t 25.3` | 持续时长（秒） |
+| `-acodec pcm_s16le` | 16-bit PCM 编码 |
+| `-ar 16000` | 采样率 16kHz |
+| `-ac 1` | 单声道 |
+
+> `-ss` 位置：放在 `-i` **之前**为快速 seek（快但可能不准）；放在 `-i` **之后**为精确 seek（慢但准）。本项目用精确 seek。
+
+### 4. 时长查询（audio_utils）
+
+查询音频总时长。
+
+```bash
+ffprobe -v error -show_entries format=duration -of json audio.wav
+```
+
+| 参数 | 含义 |
+|------|------|
+| `-v error` | 只输出错误级别日志 |
+| `-show_entries format=duration` | 只显示 format 容器的 duration 字段 |
+| `-of json` | 输出 JSON 格式 |
+
+返回示例：`{"format": {"duration": "123.456"}}`
 
 ## 配置
 

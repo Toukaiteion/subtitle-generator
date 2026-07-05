@@ -33,7 +33,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from src.common.config import load_config
+from src.common.config import resolve_config
 from src.common.logger import setup_logger
 from src.common.audio_utils import read_json, ensure_dir
 
@@ -210,16 +210,18 @@ def render_srt(entries: list[dict], field: str, max_chars: int) -> str:
     return "\n".join(lines)
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Stage 5: 字幕生成")
-    parser.add_argument("--config", default="config/default.yaml", help="配置文件路径")
-    parser.add_argument(
-        "--input-name", default=None,
-        help="输入文件名（用于命名输出字幕），未指定则用 'output'",
-    )
-    args = parser.parse_args()
+def run(cfg: dict, input_name: str = "output") -> list[Path]:
+    """阶段核心逻辑：生成 SRT 字幕文件。
 
-    cfg = load_config(args.config)
+    供 main.py 编排器直接调用，无需 subprocess。
+
+    Args:
+        cfg: 已解析的配置字典（paths.workdir/output 已转为绝对路径）。
+        input_name: 输入文件名（用于命名输出字幕），可为完整文件名或纯名称。
+
+    Returns:
+        生成的字幕文件路径列表。
+    """
     workdir = Path(cfg["paths"]["workdir"])
     output_dir = ensure_dir(Path(cfg["paths"]["output"]))
 
@@ -242,10 +244,10 @@ def main():
     # 2. 时间轴调整
     entries = adjust_timing(expanded, min_duration, min_gap)
 
-    # 3. 输出文件名
-    name = Path(args.input_name).stem if args.input_name else "output"
+    # 3. 输出文件名（取 stem，去扩展名）
+    name = Path(input_name).stem if input_name else "output"
 
-    # 4. 生成三种 SRT
+    # 4. 生成 SRT
     ja_srt = render_srt(entries, "ja", max_chars)
     zh_srt = render_srt(entries, "zh", max_chars)
 
@@ -257,11 +259,30 @@ def main():
     logger.info(f"日文字幕: {ja_path}")
     logger.info(f"中文字幕: {zh_path}")
 
+    outputs = [ja_path, zh_path]
+
     if bilingual:
         bi_srt = render_srt(entries, "bilingual", max_chars)
         bi_path = output_dir / f"{name}.bilingual.srt"
         bi_path.write_text(bi_srt, encoding="utf-8")
         logger.info(f"双语字幕: {bi_path}")
+        outputs.append(bi_path)
+
+    return outputs
+
+
+def main():
+    """独立运行入口（调试用）。"""
+    parser = argparse.ArgumentParser(description="Stage 5: 字幕生成")
+    parser.add_argument("--config", default=None, help="配置文件路径（默认自动查找）")
+    parser.add_argument(
+        "--input-name", default=None,
+        help="输入文件名（用于命名输出字幕），未指定则用 'output'",
+    )
+    args = parser.parse_args()
+
+    cfg = resolve_config(args.config)
+    run(cfg, input_name=args.input_name or "output")
 
 
 if __name__ == "__main__":

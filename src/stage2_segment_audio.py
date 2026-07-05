@@ -40,7 +40,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from src.common.config import load_config
+from src.common.config import resolve_config
 from src.common.logger import setup_logger
 from src.common.audio_utils import ensure_dir, write_json, get_audio_duration
 
@@ -64,6 +64,8 @@ def detect_silences(
     Returns:
         静音区间列表 [(start, end), ...]，仅保留时长 ≥ min_duration 的区间。
     """
+    # 完整命令: ffmpeg -i audio.wav -af silencedetect=noise=-40dB:d=0.5 -f null -
+    # 输出在 stderr（silence_start / silence_end 行），不产生实际输出文件
     cmd = [
         "ffmpeg", "-i", audio_path,
         "-af", f"silencedetect=noise={threshold_db}dB:d={min_duration}",
@@ -174,9 +176,9 @@ def split_audio(audio_path: str, segments: list[tuple[float, float]], out_dir: s
         duration = end - start
         seg_file = out_dir / f"seg_{idx:04d}.wav"
 
-        # ffmpeg -ss 起点 -t 时长 -i 输入 -acodec copy
-        # 注意：-ss 放在 -i 之前为快速 seek（可能不准），
-        # 放在 -i 之后为精确 seek。这里用精确 seek 保证切分精度。
+        # 完整命令: ffmpeg -y -i audio.wav -ss 0.0 -t 25.3 -acodec pcm_s16le -ar 16000 -ac 1 seg_0000.wav
+        # -ss 在 -i 之后为精确 seek（慢但准）；-ss 在 -i 之前为快速 seek（快但可能不准）
+        # 这里用精确 seek 保证切分精度
         cmd = [
             "ffmpeg", "-y",
             "-i", audio_path,
@@ -206,12 +208,17 @@ def split_audio(audio_path: str, segments: list[tuple[float, float]], out_dir: s
     return metadata
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Stage 2: 音频分段")
-    parser.add_argument("--config", default="config/default.yaml", help="配置文件路径")
-    args = parser.parse_args()
+def run(cfg: dict) -> list[dict]:
+    """阶段核心逻辑：按静音切分音频为 ≤28s 的段。
 
-    cfg = load_config(args.config)
+    供 main.py 编排器直接调用，无需 subprocess。
+
+    Args:
+        cfg: 已解析的配置字典（paths.workdir 已转为绝对路径）。
+
+    Returns:
+        分段元数据列表。
+    """
     workdir = Path(cfg["paths"]["workdir"])
     audio_path = str(workdir / "audio.wav")
     seg_dir = workdir / "segments"
@@ -244,6 +251,17 @@ def main():
     # 5. 写入元数据
     write_json(metadata, workdir / "segments.json")
     logger.info(f"分段元数据已写入: {workdir / 'segments.json'}")
+    return metadata
+
+
+def main():
+    """独立运行入口（调试用）。"""
+    parser = argparse.ArgumentParser(description="Stage 2: 音频分段")
+    parser.add_argument("--config", default=None, help="配置文件路径（默认自动查找）")
+    args = parser.parse_args()
+
+    cfg = resolve_config(args.config)
+    run(cfg)
 
 
 if __name__ == "__main__":

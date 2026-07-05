@@ -32,7 +32,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from src.common.config import load_config, get_device, get_torch_dtype
+from src.common.config import resolve_config, get_device, get_torch_dtype
 from src.common.logger import setup_logger
 from src.common.audio_utils import read_json, write_json
 
@@ -128,12 +128,17 @@ def transcribe_segment(pipe, segment_audio_path: str, whisper_cfg: dict) -> list
     return blocks
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Stage 3: Whisper 转写")
-    parser.add_argument("--config", default="config/default.yaml", help="配置文件路径")
-    args = parser.parse_args()
+def run(cfg: dict) -> list[dict]:
+    """阶段核心逻辑：用 Whisper 转写所有音频分段。
 
-    cfg = load_config(args.config)
+    供 main.py 编排器直接调用，无需 subprocess。
+
+    Args:
+        cfg: 已解析的配置字典（paths.workdir 已转为绝对路径）。
+
+    Returns:
+        转写结果列表 [{start, end, text}, ...]。
+    """
     workdir = Path(cfg["paths"]["workdir"])
     segments_meta = read_json(workdir / "segments.json")
 
@@ -163,6 +168,17 @@ def main():
 
     write_json(all_blocks, workdir / "transcription.json")
     logger.info(f"转写完成，共 {len(all_blocks)} 个文本块 -> {workdir / 'transcription.json'}")
+    return all_blocks
+
+
+def main():
+    """独立运行入口（调试用）。"""
+    parser = argparse.ArgumentParser(description="Stage 3: Whisper 转写")
+    parser.add_argument("--config", default=None, help="配置文件路径（默认自动查找）")
+    args = parser.parse_args()
+
+    cfg = resolve_config(args.config)
+    run(cfg)
 
 
 if __name__ == "__main__":

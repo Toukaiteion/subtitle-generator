@@ -26,7 +26,7 @@ from pathlib import Path
 # 将项目根目录加入 sys.path 以导入 common 模块
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from src.common.config import load_config
+from src.common.config import resolve_config
 from src.common.logger import setup_logger
 from src.common.audio_utils import ensure_dir
 
@@ -56,6 +56,7 @@ def extract_audio(input_file: str, output_file: str, audio_cfg: dict) -> None:
     fmt = audio_cfg.get("format", "wav")
 
     # 构建 ffmpeg 命令
+    # 完整命令: ffmpeg -y -i input.mp4 -vn -ac 1 -ar 16000 -acodec pcm_s16le -f wav audio.wav
     # -y          覆盖输出
     # -i          输入文件
     # -vn         丢弃视频流
@@ -84,18 +85,33 @@ def extract_audio(input_file: str, output_file: str, audio_cfg: dict) -> None:
     logger.info("音频提取完成")
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Stage 1: 音频提取")
-    parser.add_argument("--input", required=True, help="输入媒体文件路径")
-    parser.add_argument("--config", default="config/default.yaml", help="配置文件路径")
-    args = parser.parse_args()
+def run(cfg: dict, input_file: str) -> str:
+    """阶段核心逻辑：提取音频并转为 16kHz 单声道 WAV。
 
-    cfg = load_config(args.config)
+    供 main.py 编排器直接调用，无需 subprocess。
+
+    Args:
+        cfg: 已解析的配置字典（paths.workdir 已转为绝对路径）。
+        input_file: 输入媒体文件路径。
+
+    Returns:
+        输出音频文件路径。
+    """
     workdir = cfg["paths"]["workdir"]
     output_file = str(Path(workdir) / "audio.wav")
+    extract_audio(input_file, output_file, cfg["audio"])
+    return output_file
 
-    extract_audio(args.input, output_file, cfg["audio"])
 
+def main():
+    """独立运行入口（调试用）。"""
+    parser = argparse.ArgumentParser(description="Stage 1: 音频提取")
+    parser.add_argument("--input", required=True, help="输入媒体文件路径")
+    parser.add_argument("--config", default=None, help="配置文件路径（默认自动查找）")
+    args = parser.parse_args()
+
+    cfg = resolve_config(args.config)
+    output_file = run(cfg, args.input)
     # 输出路径到 stdout，便于编排器或其他阶段获取
     print(output_file)
 

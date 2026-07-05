@@ -33,7 +33,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT))
 
-from src.common.config import load_config
+from src.common.config import resolve_config
 from src.common.logger import setup_logger
 from src.common.audio_utils import read_json, write_json
 from translators.base import Translator
@@ -81,12 +81,17 @@ def create_translator(translation_cfg: dict) -> Translator:
         )
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Stage 4: 日译中翻译")
-    parser.add_argument("--config", default="config/default.yaml", help="配置文件路径")
-    args = parser.parse_args()
+def run(cfg: dict) -> list[dict]:
+    """阶段核心逻辑：将转写结果的日语文本翻译为中文。
 
-    cfg = load_config(args.config)
+    供 main.py 编排器直接调用，无需 subprocess。
+
+    Args:
+        cfg: 已解析的配置字典（paths.workdir 已转为绝对路径）。
+
+    Returns:
+        翻译结果列表 [{start, end, ja, zh}, ...]。
+    """
     workdir = Path(cfg["paths"]["workdir"])
 
     transcription = read_json(workdir / "transcription.json")
@@ -112,6 +117,17 @@ def main():
 
     write_json(results, workdir / "translation.json")
     logger.info(f"翻译结果已写入: {workdir / 'translation.json'}")
+    return results
+
+
+def main():
+    """独立运行入口（调试用）。"""
+    parser = argparse.ArgumentParser(description="Stage 4: 日译中翻译")
+    parser.add_argument("--config", default=None, help="配置文件路径（默认自动查找）")
+    args = parser.parse_args()
+
+    cfg = resolve_config(args.config)
+    run(cfg)
 
 
 if __name__ == "__main__":
