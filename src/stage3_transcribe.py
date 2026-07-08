@@ -38,6 +38,8 @@ from src.common.audio_utils import read_json, write_json
 
 logger = setup_logger("stage3")
 
+import faulthandler
+faulthandler.enable(all_threads=True)
 
 def load_whisper_pipeline(whisper_cfg: dict):
     """加载 Whisper ASR pipeline。
@@ -98,6 +100,7 @@ def transcribe_segment(pipe, segment_audio_path: str, whisper_cfg: dict) -> list
     gen_kwargs = whisper_cfg.get("generate_kwargs", {})
     # 确保返回时间戳
     gen_kwargs["return_timestamps"] = True
+    gen_kwargs["max_new_tokens"] = 438
     # 语言与任务
     gen_kwargs.setdefault("language", whisper_cfg.get("language", "japanese"))
     gen_kwargs.setdefault("task", whisper_cfg.get("task", "transcribe"))

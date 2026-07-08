@@ -18,21 +18,19 @@ audio:
 
 # 音频分段参数（Stage 2）
 segmentation:
-  # 单段最大时长（秒），留 2s 余量低于 Whisper 30s 上限
-  max_segment_length: 28
+  # 单段最大时长（秒），从非静音起点开始切连续段
+  max_segment_length: 30
   # 静音检测阈值（dBFS），低于此值视为静音
   silence_threshold_db: -40
   # 最短静音持续时间（秒），短于此值的静音不作为切分点
   min_silence_duration: 0.5
   # 非静音段最短时长（秒），短于此值的非静音片段视为噪声丢弃
   min_speech_duration: 0.3
-  # 强制硬切时长（秒）：单个非静音区间超过此时长强制切分（连续说话无停顿的兜底）
-  force_split_length: 30
 
 # Whisper 转写参数（Stage 3）
 whisper:
   # ModelScope 模型 ID（国内镜像）
-  model_id: "openai-mirror/whisper-large-v3-turbo"
+  model_id: "G:\\project\\subtitle-generator\\workdir\\models\\whisper-medium"
   # 设备：auto（自动检测 cuda/cpu）、cuda:0、cpu
   device: "auto"
   # 数据类型：auto（cuda 用 float16，cpu 用 float32）、float16、float32
