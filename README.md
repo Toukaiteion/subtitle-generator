@@ -300,3 +300,9 @@ SRT 格式示例：
 こんにちは世界
 你好世界
 ```
+
+```shell
+# 使用whisper-cli，vad自动切分长音频，最终识别字幕，可行命令
+# 已经基本可用，正常对话正确率很高；但是在背景音，人物语气，喘息等非对话声音较多的场景下，识别效果有限
+.\whisper-cli.exe -m G:\project\subtitle-generator\workdir\models\whisper-cli\whisper.cpp\models\ggml-large-v3-q5_0.bin -f G:\project\subtitle-generator\workdir\audio.wav -l auto --vad -vm G:\project\subtitle-generator\workdir\models\whisper-cli\whisper.cpp\ggml-silero-v6.2.0.bin --vad-min-silence-duration-ms 500 -nth 0.8 -sns --vad-max-speech-duration-s 15 -osrt -mc 0 -ojf -vt 0.8
+```
